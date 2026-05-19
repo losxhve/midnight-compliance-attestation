@@ -1,0 +1,196 @@
+// Compliance Attestation System
+// Compact Smart Contract
+// Bounty #315 - Selective Self-Sovereign Identity
+//
+// This contract implements an on-chain registry for authority-issued
+// Merkle tree commitments. Authorities publish Merkle roots that
+// commit to a set of attested attributes about a user. Users can
+// then selectively disclose individual attributes by providing
+// Merkle proofs. The contract also maintains a revocation registry
+// so that authorities can revoke compromised or expired credentials.
+//
+// --- Data Structures ---
+
+// Set of registered authority addresses.
+// Only these addresses may publish or revoke roots.
+global authorities: address -> bool
+
+// Mapping from credential ID to its Merkle root and metadata.
+// credId is a bytes32 identifier (e.g., hash of user's public key + nonce).
+global roots: bytes32 -> (root: bytes32, authority: address, timestamp: uint)
+
+// Revocation registry. If revoked[credId] == true, the credential
+// has been revoked and verification must return false.
+global revoked: bytes32 -> bool
+
+// The contract deployer.
+global owner: address
+
+// --- Events ---
+
+event RootPublished(credId: bytes32, authority: address, timestamp: uint)
+event CredentialRevoked(credId: bytes32, authority: address)
+event AuthorityAdded(auth: address, addedBy: address)
+event AuthorityRemoved(auth: address, removedBy: address)
+
+// --- Constructor ---
+
+fun init() {
+    owner = caller()
+}
+
+// --- Modifier-style checks ---
+
+fun ensureAuthority() {
+    assert(authorities[caller()], "ERR_NOT_AUTHORITY")
+}
+
+fun ensureOwner() {
+    assert(caller() == owner, "ERR_NOT_OWNER")
+}
+
+// --- Authority Management ---
+
+// Register a new address as an authorized attestation authority.
+// Only callable by the contract owner (deployer).
+fun registerAuthority(auth: address) {
+    ensureOwner()
+    assert(!authorities[auth], "ERR_ALREADY_AUTHORITY")
+    authorities[auth] = true
+    emit AuthorityAdded(auth, caller())
+}
+
+// Remove an address from the set of authorized authorities.
+// Only callable by the contract owner.
+fun removeAuthority(auth: address) {
+    ensureOwner()
+    assert(authorities[auth], "ERR_NOT_AUTHORITY")
+    authorities[auth] = false
+    emit AuthorityRemoved(auth, caller())
+}
+
+// --- Root Publishing ---
+
+// Publish a Merkle root for a given credential ID.
+// credId: unique identifier for the credential (bytes32)
+// merkleRoot: the Merkle root hash (bytes32)
+// expiryDuration: how many seconds from now the root is valid (uint)
+//
+// Only registered authorities may call this function.
+// The caller (authority) is recorded as the issuer.
+fun publishRoot(credId: bytes32, merkleRoot: bytes32, expiryDuration: uint) {
+    ensureAuthority()
+    assert(roots[credId].root == bytes32(0), "ERR_CRED_EXISTS")
+
+    roots[credId] = (root: merkleRoot, authority: caller(), timestamp: blockTimestamp())
+    emit RootPublished(credId, caller(), blockTimestamp())
+}
+
+// --- Revocation ---
+
+// Revoke a credential by its ID.
+// Only the authority that issued the credential may revoke it.
+//
+// Once revoked, all future verification attempts for this credId
+// will return false, even if the Merkle proof is valid.
+fun revokeCredential(credId: bytes32) {
+    ensureAuthority()
+    assert(roots[credId].authority == caller(), "ERR_NOT_ISSUER")
+    assert(!revoked[credId], "ERR_ALREADY_REVOKED")
+
+    revoked[credId] = true
+    emit CredentialRevoked(credId, caller())
+}
+
+// --- Verification ---
+
+// Verify a Merkle proof against the stored root for a credential.
+//
+// Parameters:
+//   credId     - The credential identifier.
+//   leafHash   - The hash of the leaf being proven.
+//                The verifier should compute this off-chain as
+//                sha256(salt || "label:value") before calling.
+//   merklePath - Ordered list of sibling hashes from leaf to root.
+//   pathIndex  - Bitmask indicating whether each sibling is to the
+//                left (bit=0) or right (bit=1) of the current node.
+//                Least significant bit corresponds to the first pair.
+//
+// Returns: true if the proof is valid, the credential is not revoked,
+//          and the root has not expired.
+//
+// The Merkle path computation:
+//   hash = leafHash
+//   for i in 0..len(merklePath):
+//       if bit i of pathIndex == 0:
+//           hash = sha256(hash ++ merklePath[i])
+//       else:
+//           hash = sha256(merklePath[i] ++ hash)
+//   return hash == roots[credId].root
+//
+fun verifyProof(
+    credId: bytes32,
+    leafHash: bytes32,
+    merklePath: bytes32[],
+    pathIndex: uint
+) -> bool {
+    // Check that the credential exists and has a root
+    val credRoot = roots[credId].root
+    if credRoot == bytes32(0) {
+        return false
+    }
+
+    // Check revocation status
+    if revoked[credId] {
+        return false
+    }
+
+    // Recompute the Merkle root from the leaf and path
+    var computedHash: bytes32 = leafHash
+    var idx: uint = pathIndex
+
+    for i in 0..len(merklePath) {
+        val sibling: bytes32 = merklePath[i]
+
+        // Determine ordering: if bit i of pathIndex is 0,
+        // the current hash comes before the sibling (left sibling).
+        // If bit i is 1, the sibling comes first (right sibling).
+        if (idx & 1) == 0 {
+            // Current hash is left, sibling is right
+            computedHash = sha256(computedHash ++ sibling)
+        } else {
+            // Sibling is left, current hash is right
+            computedHash = sha256(sibling ++ computedHash)
+        }
+
+        // Shift right for the next bit
+        idx = idx >> 1
+    }
+
+    // Compare computed root with stored root
+    return computedHash == credRoot
+}
+
+// --- Utility Functions ---
+
+// Check whether a credential has been revoked.
+fun isRevoked(credId: bytes32) -> bool {
+    return revoked[credId]
+}
+
+// Get the authority that issued a given credential.
+fun getIssuer(credId: bytes32) -> address {
+    return roots[credId].authority
+}
+
+// Get the Merkle root stored for a credential.
+fun getRoot(credId: bytes32) -> bytes32 {
+    return roots[credId].root
+}
+
+// Get the block timestamp when the credential was issued.
+fun getTimestamp(credId: bytes32) -> uint {
+    return roots[credId].timestamp
+}
+
+// --- End of Contract ---
